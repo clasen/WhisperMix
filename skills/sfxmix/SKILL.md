@@ -20,7 +20,6 @@ Do not use for TTS, translation, or live microphone streaming.
 Important limits:
 - Local models are file-only (`fromFile`), no `fromStream`.
 - API models need `OPENAI_API_KEY` or `GROQ_API_KEY`.
-- `ffmpeg` is required for long files.
 
 ## Basic usage
 
@@ -55,4 +54,3 @@ console.log(result.words);
 
 - `OPENAI_API_KEY` / `GROQ_API_KEY is not set`: set env var or use a local model.
 - `fromStream not supported`: use `fromFile` with local models.
-- `Cannot find ffmpeg`: install `ffmpeg` and retry.

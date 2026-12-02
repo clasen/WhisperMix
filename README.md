@@ -131,7 +131,7 @@ Notes:
 
 ### ⏱️ Long Audio Processing
 
-WhisperMix automatically handles long audio files by splitting them into smaller segments if they exceed 15 minutes in duration. This process is transparent to the user and works with both API-based and local models:
+WhisperMix automatically handles long audio files by splitting them into smaller segments if they exceed 10 minutes in duration. This process is transparent to the user and works with both API-based and local models:
 
 The segmented transcriptions are automatically merged into a single result, ensuring a smooth experience when working with content of any length.
 
@@ -170,7 +170,7 @@ Creates a new WhisperMix instance.
 
 - `options.model`: The model to use for transcription. Can be `'openai/whisper-1'` (OpenAI), `'groq/whisper-large-v3'` (Groq), `'xenova/whisper-large-v3'` or `'xenova/whisper-base'` (local Whisper), `'istupakov/parakeet-tdt-0.6b-v3'`, `'efederici/parakeet-tdt-0.6b-v3-int4'`, or `'nasedkinpv/parakeet-tdt-0.6b-v3-int8'` (local Parakeet).
 - `options.bottleneck`: (Optional) Configuration for Bottleneck rate limiting (API models only).
-- `options.chunkSize`: (Optional) The size in seconds of the chunks to split the audio into. Default is 890 seconds.
+- `options.chunkSize`: (Optional) The size in seconds of the chunks to split the audio into. Default is 600 seconds (40 for Parakeet models). API models receive each chunk as a 16 kHz mono WAV of about 32 KB per second, so keep it under your provider's upload limit.
 - `options.language`: (Optional) Language for local Whisper model. Defaults to 'auto' for automatic detection.
 - `options.wordTimestamps`: (Optional) Return `{ text, words }` instead of plain text, where each word has `start` and `end` times in seconds.
 

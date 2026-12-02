@@ -1,7 +1,7 @@
 import fs from 'fs';
 import Bottleneck from 'bottleneck';
 import path from 'path';
-import os from 'os'; // For temporary directory
+import os from 'os';
 import { Readable } from 'stream';
 import { pipeline as streamPipeline } from 'stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'stream/web';
@@ -138,6 +138,54 @@ const PARAKEET_LAYOUTS = {
     },
 } satisfies Record<string, ParakeetLayout>;
 const PARAKEET_DEFAULT_CHUNK_SIZE = 40;
+const SAMPLE_RATE = 16000;
+
+/** Downmixes to mono and resamples to SAMPLE_RATE, averaging the source samples behind each output sample. */
+function toMonoSamples(channelData: Float32Array[], sampleRate: number): Float32Array {
+    const sourceLength = channelData[0].length;
+    const ratio = sampleRate / SAMPLE_RATE;
+    const samples = new Float32Array(Math.round(sourceLength / ratio));
+
+    for (let i = 0; i < samples.length; i++) {
+        const start = Math.min(Math.floor(i * ratio), sourceLength - 1);
+        const end = Math.min(Math.max(Math.floor((i + 1) * ratio), start + 1), sourceLength);
+        let sum = 0;
+        for (const channel of channelData) {
+            for (let j = start; j < end; j++) {
+                sum += channel[j];
+            }
+        }
+        samples[i] = sum / ((end - start) * channelData.length);
+    }
+    return samples;
+}
+
+/** Encodes mono SAMPLE_RATE samples as a 16-bit PCM WAV file. */
+function encodeWav(samples: Float32Array): Buffer {
+    const headerSize = 44;
+    const bytesPerSample = 2;
+    const dataSize = samples.length * bytesPerSample;
+    const wav = Buffer.alloc(headerSize + dataSize);
+
+    wav.write('RIFF', 0, 'ascii');
+    wav.writeUInt32LE(headerSize - 8 + dataSize, 4);
+    wav.write('WAVEfmt ', 8, 'ascii');
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(SAMPLE_RATE, 24);
+    wav.writeUInt32LE(SAMPLE_RATE * bytesPerSample, 28);
+    wav.writeUInt16LE(bytesPerSample, 32);
+    wav.writeUInt16LE(bytesPerSample * 8, 34);
+    wav.write('data', 36, 'ascii');
+    wav.writeUInt32LE(dataSize, 40);
+
+    for (let i = 0; i < samples.length; i++) {
+        const sample = Math.max(-1, Math.min(1, samples[i]));
+        wav.writeInt16LE(Math.round(sample * 0x7fff), headerSize + i * bytesPerSample);
+    }
+    return wav;
+}
 
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -173,7 +221,7 @@ class WhisperMix {
             reservoirRefreshAmount: 18,
             reservoirRefreshInterval: 60000
         };
-        this.chunkSize = 15 * 60 - 10; // 14 minutes 50 seconds
+        this.chunkSize = 10 * 60; // a 10 minute WAV chunk is about 19 MB, under the 25 MB API upload limit
 
         const config: Record<WhisperMixModel, ModelConfig> = {
             'openai/whisper-1': {
@@ -252,67 +300,31 @@ class WhisperMix {
             throw new Error(`File not found: ${absolutePath}`);
         }
 
-        const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'whispermix-chunks-'));
-
-        try {
-            const { getAudioDurationInSeconds } = await import('get-audio-duration');
-            const duration = await getAudioDurationInSeconds(absolutePath);
-
-            if (duration <= this.chunkSize) {
-                // Process as a single file
-                return await this._transcribeFilePath(absolutePath, transcriptionOptions);
-            } else {
-                // Split audio and process chunks
-                const transcriptions: Transcription[] = [];
-                const numChunks = Math.ceil(duration / this.chunkSize);
-                const { default: ffmpeg } = await import('fluent-ffmpeg');
-
-                for (let i = 0; i < numChunks; i++) {
-                    const chunkPath = path.join(tempDir, `chunk-${i}.mp3`);
-                    const startTime = i * this.chunkSize;
-
-                    await new Promise<void>((resolve, reject) => {
-                        ffmpeg(absolutePath)
-                            .setStartTime(startTime)
-                            .setDuration(this.chunkSize)
-                            .output(chunkPath)
-                            .on('end', () => {
-                                resolve();
-                            })
-                            .on('error', (err) => {
-                                console.error(`Error creating chunk ${i + 1}:`, err);
-                                reject(err);
-                            })
-                            .run();
-                    });
-
-                    const transcription = await this._transcribeFilePath(chunkPath, transcriptionOptions);
-                    transcriptions.push(this._offsetTranscription(transcription, startTime));
-
-                    // Clean up chunk immediately after processing
-                    try {
-                        await fs.promises.unlink(chunkPath);
-                    } catch (unlinkErr) {
-                        console.warn(`Could not delete chunk ${chunkPath}:`, unlinkErr);
-                    }
-                }
-                return this._mergeTranscriptions(transcriptions, transcriptionOptions, duration);
-            }
-        } finally {
-            // Clean up the temporary directory
-            try {
-                await fs.promises.rm(tempDir, { recursive: true, force: true });
-            } catch (rmErr) {
-                console.warn(`Could not delete temporary directory ${tempDir}:`, rmErr);
-            }
+        const { default: audioDecode } = await import('@audio/decode');
+        const { channelData, sampleRate } = await audioDecode(await fs.promises.readFile(absolutePath));
+        if (!channelData.length) {
+            throw new Error(`No audio could be decoded from: ${absolutePath}`);
         }
-    }
+        const samples = toMonoSamples(channelData, sampleRate);
+        const duration = samples.length / SAMPLE_RATE;
 
-    async _transcribeFilePath(filePath: string, options: ResolvedTranscriptionOptions): Promise<Transcription> {
-        if (this.isLocal) {
-            return this._transcribeLocalFile(filePath, options);
+        if (duration <= this.chunkSize) {
+            return this.isLocal
+                ? this._transcribeLocalSamples(samples, transcriptionOptions)
+                : this.fromStream(fs.createReadStream(absolutePath), transcriptionOptions);
         }
-        return this.fromStream(fs.createReadStream(filePath), options);
+
+        const transcriptions: Transcription[] = [];
+        const chunkLength = Math.round(this.chunkSize * SAMPLE_RATE);
+
+        for (let offset = 0; offset < samples.length; offset += chunkLength) {
+            const chunk = samples.subarray(offset, offset + chunkLength);
+            const transcription = this.isLocal
+                ? await this._transcribeLocalSamples(chunk, transcriptionOptions)
+                : await this.limiter.schedule(() => this._makeRequest(encodeWav(chunk), transcriptionOptions, 'wav'));
+            transcriptions.push(this._offsetTranscription(transcription, offset / SAMPLE_RATE));
+        }
+        return this._mergeTranscriptions(transcriptions, transcriptionOptions, duration);
     }
 
     async fromStream(audioStream: AsyncIterable<Uint8Array>, options: TranscriptionOptions = {}): Promise<Transcription> {
@@ -330,13 +342,13 @@ class WhisperMix {
         return this.limiter.schedule(() => this._makeRequest(buffer, transcriptionOptions));
     }
 
-    async _makeRequest(buffer: Buffer, options: ResolvedTranscriptionOptions): Promise<Transcription> {
+    async _makeRequest(buffer: Buffer, options: ResolvedTranscriptionOptions, format: 'mp3' | 'wav' = 'mp3'): Promise<Transcription> {
         if (!this.apiUrl) {
             throw new Error(`Model "${this.model}" has no API endpoint.`);
         }
-        const blob = new Blob([new Uint8Array(buffer)], { type: 'audio/mpeg' });
+        const blob = new Blob([new Uint8Array(buffer)], { type: format === 'wav' ? 'audio/wav' : 'audio/mpeg' });
         const formData = new FormData();
-        formData.append('file', blob, 'audio.mp3');
+        formData.append('file', blob, `audio.${format}`);
         formData.append('model', this.modelName);
         if (this.language) {
             formData.append('language', this.language);
@@ -365,37 +377,8 @@ class WhisperMix {
         return this._formatApiTranscription(responseData, options);
     }
 
-    async _transcribeLocalFile(filePath: string, options: ResolvedTranscriptionOptions): Promise<Transcription> {
+    async _transcribeLocalSamples(audioData: Float32Array, options: ResolvedTranscriptionOptions): Promise<Transcription> {
         try {
-            // Read the audio file as a buffer
-            const buffer = fs.readFileSync(filePath);
-
-            // Decode the audio file (supports MP3, WAV, etc.)
-            const { default: audioDecode } = await import('audio-decode');
-            const audioBuffer = await audioDecode(buffer);
-
-            // Convert to Float32Array and resample to 16kHz if needed
-            let audioData = new Float32Array(audioBuffer.length);
-
-            // Copy audio data
-            for (let i = 0; i < audioBuffer.length; i++) {
-                audioData[i] = audioBuffer.getChannelData(0)[i];
-            }
-
-            // Resample to 16kHz if the sample rate is different
-            if (audioBuffer.sampleRate !== 16000) {
-                const ratio = 16000 / audioBuffer.sampleRate;
-                const newLength = Math.round(audioData.length * ratio);
-                const resampledData = new Float32Array(newLength);
-
-                for (let i = 0; i < newLength; i++) {
-                    const oldIndex = Math.floor(i / ratio);
-                    resampledData[i] = audioData[oldIndex] || 0;
-                }
-
-                audioData = resampledData;
-            }
-
             // Reuse a single pipeline instance so repeated calls don't re-download/re-initialize.
             const transcriber = await this._getLocalTranscriber();
 
@@ -404,7 +387,7 @@ class WhisperMix {
                     console.log('[WhisperMix] "language" option is ignored for Parakeet local models.');
                     this._warnedParakeetLanguage = true;
                 }
-                const result = await transcriber.transcribeSamples(audioData, 16000);
+                const result = await transcriber.transcribeSamples(audioData, SAMPLE_RATE);
                 const text = result?.text ?? result?.utterance_text;
                 if (typeof text !== 'string') {
                     throw new Error('Parakeet transcription returned no text output.');
